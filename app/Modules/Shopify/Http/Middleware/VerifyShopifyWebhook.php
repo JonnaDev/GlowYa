@@ -6,6 +6,7 @@ namespace App\Modules\Shopify\Http\Middleware;
 
 use Closure;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -31,6 +32,18 @@ class VerifyShopifyWebhook
         );
 
         if (! hash_equals($computed, $hmacHeader)) {
+            // Sin este registro un 401 es invisible: el webhook "no llega" y no
+            // hay forma de distinguirlo de que Shopify nunca lo haya enviado.
+            Log::channel('single')->warning('[Shopify Webhook] Firma inválida', [
+                'topic' => $request->header('X-Shopify-Topic'),
+                'shop' => $request->header('X-Shopify-Shop-Domain'),
+                'webhook_id' => $request->header('X-Shopify-Webhook-Id'),
+                'signature_present' => $hmacHeader !== '',
+                'secret_source' => config('services.shopify.webhook_secret') !== null
+                    ? 'SHOPIFY_WEBHOOK_SECRET'
+                    : 'SHOPIFY_API_SECRET',
+            ]);
+
             abort(401, 'Invalid webhook signature.');
         }
 
