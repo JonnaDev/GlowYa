@@ -92,20 +92,20 @@ La tabla `orders` no es solo un snapshot — es el centro operativo del negocio.
 | Columna | Tipo | Notas |
 |---|---|---|
 | `id` | bigint PK | |
-| `idempotency_key` | string UNIQUE | Generado en cliente o en controller antes de llamar Shopify |
-| `shopify_order_id` | string nullable indexed | Llega tras llamada exitosa a Shopify |
+| `idempotency_key` | string UNIQUE | Generado en cliente o en controller antes de llamar Shopify. En pedidos externos (§8.3) vale `shopify:{id del pedido en Shopify}` |
+| `shopify_order_id` | string nullable indexed | Llega tras llamada exitosa a Shopify. En pedidos externos (§8.3) se guarda al importar |
 | `dropi_order_id` | string nullable indexed | Si se logra extraer del payload |
 | `shopify_fulfillment_id` | string nullable | ID del fulfillment de Shopify — llega vía webhook `fulfillments/create` |
-| `source` | enum (`web_form`, `whatsapp_bot`, `admin_panel`) | KPI de canal de captura — todo canal externo entra siempre por `OrderService` |
+| `source` | enum (`web_form`, `whatsapp_bot`, `admin_panel`, `shopify`) | KPI de canal de captura — todo canal externo entra siempre por `OrderService`. `shopify` = pedido creado fuera del backend que no se identifica como del bot (§8.3) |
 
 **Datos del destinatario (ya no caben en un único `address` libre)**
 
 | Columna | Tipo | Notas |
 |---|---|---|
 | `recipient_full_name` | string | Aparece en guía del courier |
-| `recipient_id_number` | string indexed | **Cédula obligatoria** — anti-fraude COD y exigencia de algunas transportadoras |
+| `recipient_id_number` | string nullable indexed | **Cédula obligatoria en el formulario web** — anti-fraude COD y exigencia de algunas transportadoras. La columna admite `NULL` solo para pedidos externos (§8.3): Shopify no tiene ese campo |
 | `recipient_phone` | string | Celular para que el courier llame antes de visitar |
-| `recipient_email` | string indexed | Magic link de reseña + comprobantes |
+| `recipient_email` | string nullable indexed | Magic link de reseña + comprobantes. Obligatorio en el formulario web; `NULL` posible en pedidos externos (§8.3) |
 | `recipient_department` | string | Departamento (Antioquia, Cundinamarca, Valle, etc.) |
 | `recipient_city` | string indexed | Ciudad/municipio — define qué courier puede entregar |
 | `recipient_neighborhood` | string nullable | Barrio — algunos couriers lo piden para zonificación |
@@ -234,7 +234,7 @@ Todos los Jobs que llamen a APIs externas implementan `tries = 5`, `backoff = [1
 
 - **Laravel NUNCA llama a Dropi directamente.** Dropi solo acepta integraciones autorizadas; Shopify ya es el partner autorizado. Mantener este flujo resuelve el problema de IPs.
 - **Shopify rate limits:** REST 40 req/s, GraphQL cost-based. Por eso todo va a colas.
-- **Webhooks de Shopify** hacia un único endpoint `POST /api/webhooks/shopify` (registrado en `routes/api.php`, ruteado internamente por header `X-Shopify-Topic`). Verificación HMAC-SHA256 obligatoria vía middleware `VerifyShopifyWebhook`. Webhooks activos en producción: `orders/cancelled`, `orders/updated`, `fulfillments/create`, `fulfillments/update`.
+- **Webhooks de Shopify** hacia un único endpoint `POST /api/webhooks/shopify` (registrado en `routes/api.php`, ruteado internamente por header `X-Shopify-Topic`). Verificación HMAC-SHA256 obligatoria vía middleware `VerifyShopifyWebhook`. Webhooks activos en producción: `orders/create`, `orders/cancelled`, `orders/updated`, `fulfillments/create`, `fulfillments/update`.
 - **Modelo de pago:** 100% COD/recaudo en validación. Sin pasarela online, sin PSE, sin tarjeta. El cliente paga al courier al recibir. El form se envía al controller, controller crea orden local, encola job de envío a Shopify, redirige a página de confirmación.
 - **Conciliación nocturna:** comando artisan `orders:reconcile` que compara estado local vs Shopify y marca inconsistencias para revisión manual.
 
@@ -284,7 +284,7 @@ Dropi expone ~60 estados (incluye duplicados de courier). Solo mapeamos los **ca
 
 **Reglas de captura:**
 
-- **Toda creación de orden pasa por `OrderService::createFromPayload($payload, $source)`.** Único punto de entrada. Form web, bot WhatsApp, admin manual y futuros canales convergen acá.
+- **Toda orden que nace en GlowYa pasa por `OrderService::createFromPayload($payload, $source)`.** Único punto de entrada para form web, admin manual y cualquier canal que llame al backend. La única excepción son los pedidos que nacen en Shopify, que entran por `OrderService::importFromShopify()` (§8.3).
 - **`source` se persiste en `orders.source`** para atribución por canal (KPI de ROAS por origen).
 - **No se valida cobertura en el formulario.** El cliente puede pedir desde cualquier ciudad; el operador valida cobertura al confirmar en Dropi. Si la ciudad no tiene courier disponible, se cancela con `cancellation_reason='no_coverage'`. Esta decisión privilegia conversión sobre filtrado preventivo.
 - **No hay tabla `coverage_cities`.** Dropi mismo expone los couriers disponibles por ciudad al momento de generar guía — esa es la fuente de verdad, no una réplica nuestra.
@@ -294,7 +294,60 @@ Dropi expone ~60 estados (incluye duplicados de courier). Solo mapeamos los **ca
 - **`financial_status` no se setea desde Laravel** — se deja en el default de Shopify (`pending`), porque refleja la realidad: el cliente todavía no pagó (lo hará al courier).
 - **Checkbox "Sincronizar órdenes pagadas automáticamente" en Dropi: DESMARCADO.** Como no habrá nunca un `financial_status='paid'` real (es todo COD), si quedara marcado Dropi no recogería ninguna orden. Desmarcarlo permite que Dropi se traiga todas las órdenes nuevas y caigan en `PENDIENTE_CONFIRMACION` para confirmación manual.
 
-**Regla de adopción de canales externos:** cualquier integración futura de captura (bot WhatsApp, call center, marketplace) **debe poder apuntar a `POST /api/orders` de GlowYa**. Si un proveedor solo permite push directo a Dropi y no a webhook propio, se descarta como integración por la pérdida de propiedad de cliente.
+**Regla de adopción de canales externos (actualizada 14 nov 2026):** una integración de captura (bot WhatsApp, call center, marketplace) se acepta si el pedido queda registrado en GlowYa por una de estas dos vías:
+
+1. Llama a `POST /api/orders` de GlowYa (endpoint todavía pendiente, ver §13), o
+2. Crea el pedido en Shopify, de donde el backend lo captura por el webhook `orders/create` (§8.3). Es la vía elegida para el bot de Chatea Pro.
+
+Si un proveedor solo permite push directo a Dropi, sin pasar por Shopify ni por el backend, se descarta por la pérdida de propiedad de cliente.
+
+### 8.3 Pedidos creados fuera del backend (webhook `orders/create`)
+
+Desde el 14 nov 2026 el backend registra también los pedidos que nacen directamente en Shopify: los que cree el bot de WhatsApp con su propia app de Shopify y los que se creen a mano en el panel de la tienda.
+
+```
+Bot WhatsApp / pedido manual ──> Shopify crea el pedido ──> Dropi (PENDIENTE_CONFIRMACION)
+                                       │
+                                       └─ webhook orders/create
+                                              ↓
+                                  POST /api/webhooks/shopify (HMAC verificado)
+                                              ↓
+                                  ShopifyWebhookController::handleOrderCreated()
+                                              ↓
+                                  OrderService::importFromShopify($payload)
+                                              ↓
+                                  Orden local con status_local='sent_to_shopify'
+                                  (NO se encola SendOrderToShopifyJob)
+```
+
+**Reglas de la importación:**
+
+- **Nunca se reenvía a Shopify.** El pedido ya existe allí; encolar `SendOrderToShopifyJob` lo duplicaría en Shopify y en Dropi.
+- **Los pedidos propios se ignoran.** `SendOrderToShopifyJob` etiqueta todo lo que envía con `glowya`; si el webhook trae esa etiqueta, responde `{"status":"ignored"}` porque la orden ya está en la DB.
+- **Una entrega repetida no duplica.** La orden se guarda con `idempotency_key = shopify:{id}`; si Shopify reintenta el webhook, responde `{"status":"already_exists"}`.
+- **Origen (`orders.source`):** `whatsapp_bot` si el `app_id` del pedido coincide con `SHOPIFY_BOT_APP_ID`, o si el pedido trae la etiqueta `SHOPIFY_BOT_TAG` (por defecto `whatsapp`). Cualquier otro pedido externo queda como `shopify`.
+- **Datos del destinatario:** se toman de `shipping_address`; si falta, de `billing_address`; si falta, de la dirección por defecto del cliente. `province` → departamento, `address2` → barrio, `address1` → dirección. El celular se guarda en 10 dígitos (se quita el indicativo 57). La cédula queda en `NULL`.
+- **Productos:** cada línea se enlaza con `products` por `shopify_variant_id`. Si el producto no está importado, la línea se guarda igual con `product_id = NULL` y el título que envía Shopify.
+- **Seguimiento posterior:** los webhooks de guía, actualización y cancelación actualizan estas órdenes igual que las demás, porque las buscan por `shopify_order_id`.
+
+**Solo llegan pedidos reales, no borradores.** Shopify no dispara `orders/create` por un borrador sin completar. La integración de Chatea Pro pide permisos de borradores (`write_draft_orders`), así que el bot debe completar el borrador para que el pedido exista y llegue al backend.
+
+**Cómo identificar los pedidos del bot.** Cada importación deja en `storage/logs/laravel.log` la línea `[Webhook] External order imported` con `shopify_source_name`, `shopify_app_id` y `shopify_tags`. Con el primer pedido real del bot se decide qué variable configurar:
+
+| Lo que trae el pedido del bot | Qué configurar en `.env` |
+|---|---|
+| Un `shopify_app_id` propio de la app de Chatea Pro | `SHOPIFY_BOT_APP_ID=<ese id>` |
+| `shopify_app_id = 1354745` (app de borradores de Shopify, la misma de un pedido manual) | No sirve para distinguirlo: el bot debe añadir una etiqueta al pedido y esa etiqueta va en `SHOPIFY_BOT_TAG` |
+
+Referencia: un pedido creado a mano en el panel llega con `source_name = shopify_draft_order`, `app_id = 1354745` y sin etiquetas.
+
+**Credenciales del bot:** Chatea Pro se conecta con una app de Shopify propia, creada solo para él. No se le entregan el Client ID ni el Client Secret de la app del backend: ese secret es además el respaldo de la verificación de webhooks (§15).
+
+**Estado al 14 nov 2026:**
+
+- Verificado en producción con un pedido manual (orden local #12, `source = shopify`).
+- Pendiente: conectar Chatea Pro, comprobar que completa los borradores y definir cómo se identifican sus pedidos.
+- Tests: `tests/Feature/Shopify/ShopifyOrderCreatedWebhookTest.php`.
 
 ---
 
@@ -332,7 +385,7 @@ No invertir tiempo en Reverb hasta migrar a VPS.
 
 ### Variables de entorno
 
-`.env` nunca en git. Configurar manualmente la primera vez en el hosting. Mínimo requerido: `APP_KEY`, `DB_*`, `SHOPIFY_STORE`, `SHOPIFY_API_VERSION`, `SHOPIFY_ACCESS_TOKEN`, `SHOPIFY_API_KEY`, `SHOPIFY_API_SECRET`, `SHOPIFY_WEBHOOK_SECRET`, `SENTRY_LARAVEL_DSN`. Las credenciales Shopify cambian según entorno: local apunta a la dev store (Glofit CO — `glofit-shop.myshopify.com`), producción apunta a la tienda real (`glowya-8.myshopify.com`).
+`.env` nunca en git. Configurar manualmente la primera vez en el hosting. Mínimo requerido: `APP_KEY`, `DB_*`, `SHOPIFY_STORE`, `SHOPIFY_API_VERSION`, `SHOPIFY_ACCESS_TOKEN`, `SHOPIFY_API_KEY`, `SHOPIFY_API_SECRET`, `SHOPIFY_WEBHOOK_SECRET`, `SENTRY_LARAVEL_DSN`. Opcionales, para reconocer los pedidos del bot de WhatsApp (§8.3): `SHOPIFY_BOT_APP_ID`, `SHOPIFY_BOT_TAG`. Las credenciales Shopify cambian según entorno: local apunta a la dev store (Glofit CO — `glofit-shop.myshopify.com`), producción apunta a la tienda real (`glowya-8.myshopify.com`).
 
 ### Caché de Laravel
 
@@ -356,9 +409,11 @@ En producción siempre `config:cache`, `route:cache`, `view:cache`. Limpiar (`op
 | Reseñas falsas / spam de competencia  | Magic link firmado vinculado a `order_item_id` + moderación admin obligatoria (`status = pending` por defecto) |
 | Re-importar producto deja reseñas huérfanas | Soft-delete + upsert por `shopify_product_id` mantiene `products.id` estable |
 | Pérdida COD sin métrica (no se distingue rechazo vs no-cobertura vs fraude) | Columna `orders.cancellation_reason` con enum cargado manual o por webhook |
-| Lógica de creación duplicada en form web vs bot WhatsApp vs admin | Único punto de entrada `OrderService::createFromPayload($payload, $source)` |
+| Lógica de creación duplicada en form web vs bot WhatsApp vs admin | Todo pasa por `OrderService`: `createFromPayload()` para lo que nace en GlowYa, `importFromShopify()` para lo que nace en Shopify (§8.3) |
+| Webhook rechazado por firma sin dejar rastro (pasó el 14 nov 2026: el secreto de producción no coincidía con el de Shopify) | `VerifyShopifyWebhook` registra `[Shopify Webhook] Firma inválida` antes del 401; diagnóstico en §15 |
+| Pedido externo importado dos veces o reenviado a Shopify | `idempotency_key = shopify:{id}` + etiqueta `glowya` en los pedidos propios + `importFromShopify()` no encola el job (§8.3) |
 | Estado Dropi no mapeado pasa silencioso (orden colgada) | Mapping mínimo §8.1 + logging empírico de webhooks en primeros 5-10 pedidos reales |
-| Bot externo crea órdenes directo en Dropi (regalando cliente al canal) | Regla de adopción §8.2: todo canal externo debe POSTear a `/api/orders`; los que no, se descartan |
+| Bot externo crea órdenes directo en Dropi (regalando cliente al canal) | Regla de adopción §8.2: el canal debe llamar a `/api/orders` o crear el pedido en Shopify, donde lo captura `orders/create` (§8.3); los que no, se descartan |
 
 ---
 
@@ -403,7 +458,11 @@ En producción siempre `config:cache`, `route:cache`, `view:cache`. Limpiar (`op
 - [PENDING] Sección "Confía en nosotros" en home con reseñas globales aprobadas (cacheada)
 - [X] Tabla `orders` con todos los campos extendidos del §5 (recipient_*, source, cancellation_reason, shipping_cost_internal)
 - [X] `OrderService::createFromPayload($payload, $source)` como único punto de creación de órdenes
-- [PENDING] Endpoint `POST /api/orders` autenticado por API key (placeholder para bot WhatsApp post-MVP)
+- [PENDING] Endpoint `POST /api/orders` autenticado por API key (placeholder para bot WhatsApp post-MVP) — en espera: no se construye hasta tener las APIs de Chatea Pro y haber definido el token que usarán
+- [X] Captura de pedidos creados fuera del backend por webhook `orders/create` (§8.3) — verificado en producción el 14 nov 2026 con un pedido manual
+- [PENDING] Conectar Chatea Pro con una app de Shopify propia y comprobar que completa los borradores (si no, sus pedidos no llegan al backend)
+- [PENDING] Definir cómo se reconocen los pedidos del bot: `SHOPIFY_BOT_APP_ID` o etiqueta `SHOPIFY_BOT_TAG` (§8.3)
+- [PENDING] Validar con un pedido real los webhooks de guía y cancelación — hasta el 14 nov 2026 producción no había aceptado ningún webhook, así que esos handlers solo están probados con tests
 - [PENDING] Configurar mapping Dropi↔Shopify según §8.1 (5 estados canónicos)
 - [X] **Desmarcar** "Sincronizar órdenes pagadas automáticamente" en panel Dropi (todo es COD)
 - [PENDING] Logger temporal de payloads **completos** de webhooks Shopify — `ShopifyWebhookController::handle()` hoy solo logea topic + `shopify_order_id`; §8.1 pide el payload entero durante los primeros 5-10 pedidos
@@ -572,6 +631,8 @@ SHOPIFY_ACCESS_TOKEN=shpat_xxxxx            # Token de la app instalada
 SHOPIFY_API_KEY=xxxxx                       # Client ID de la app
 SHOPIFY_API_SECRET=shpss_xxxxx              # Client Secret de la app
 SHOPIFY_WEBHOOK_SECRET=xxxxx                # Clave de firma de webhooks (Settings → Webhooks)
+SHOPIFY_BOT_APP_ID=                         # Opcional: app_id de la app de Shopify del bot (§8.3)
+SHOPIFY_BOT_TAG=whatsapp                    # Opcional: etiqueta que marca un pedido como del bot (§8.3)
 ```
 
 Todas mapeadas en `config/services.php` → `services.shopify.*`.
@@ -582,6 +643,7 @@ Los webhooks se registraron **manualmente desde Shopify Admin → Settings → N
 
 | Evento en Shopify | Topic (`X-Shopify-Topic`) | Handler en `ShopifyWebhookController` | Acción en `orders` |
 |---|---|---|---|
+| Creación de pedido | `orders/create` | `handleOrderCreated()` | Importa el pedido si nació fuera del backend (§8.3); ignora los propios |
 | Cancelación de pedido | `orders/cancelled` | `handleCancelled()` | `status_local` → `cancelled` + `cancellation_reason` |
 | Creación de preparación de pedido | `fulfillments/create` | `handleFulfillmentCreated()` | `status_local` → `fulfilled` + captura `tracking_number`, `tracking_url`, `shopify_fulfillment_id` |
 | Actualización de pedido | `orders/updated` | `handleUpdated()` | Sincroniza `status_shopify` sin pisar `status_local` |
@@ -595,6 +657,37 @@ Los webhooks se registraron **manualmente desde Shopify Admin → Settings → N
 > **Nota sobre `orders/fulfilled`:** el controller también maneja este topic como fallback, pero el evento principal para marcar fulfillment es `fulfillments/create` (disparado directamente por Dropi). `orders/fulfilled` rara vez llega como topic separado en este flujo.
 
 > **Webhooks solo funcionan en producción** con URL pública (`glowya.com.co`). En desarrollo local no se reciben webhooks de Shopify — las pruebas de flujo completo se hacen directamente en producción contra la tienda GlowYa.
+
+### Secreto de firma y diagnóstico de webhooks
+
+**El secreto no es la suscripción.** `SHOPIFY_WEBHOOK_SECRET` solo sirve para comprobar la firma. Para que Shopify envíe un evento tiene que existir además su webhook en Settings → Notifications → Webhooks.
+
+**Qué secreto firma.** Los webhooks creados en el panel se firman con la clave que aparece al pie de esa pantalla, que es de la tienda y no de la app. El middleware compara contra un único valor: `SHOPIFY_WEBHOOK_SECRET`, y si está vacío, `SHOPIFY_API_SECRET`. La app del backend no tiene webhooks registrados por API (comprobado el 14 nov 2026), así que todos se firman con la clave de la tienda.
+
+**Si se rota la clave en Shopify,** hay que copiarla en el `.env` de producción y regenerar la caché; sin eso el backend sigue comparando contra la anterior y rechaza todo con 401:
+
+```bash
+php artisan optimize:clear && php artisan optimize
+```
+
+**Si un webhook "no llega",** revisar en este orden desde `public_html`:
+
+```bash
+# 1. ¿Qué pasó con los últimos webhooks?
+grep "Shopify Webhook" storage/logs/laravel.log | tail -5
+
+# 2. ¿Qué secreto está usando el backend? (solo los 6 primeros caracteres)
+php artisan tinker --execute="echo substr((string) config('services.shopify.webhook_secret'), 0, 6);"
+```
+
+| Lo que muestra el log | Significado | Solución |
+|---|---|---|
+| `[Shopify Webhook] {"topic":...}` | El webhook entró y se procesó | Ninguna |
+| `[Shopify Webhook] Firma inválida` con `"signature_present":true` | Shopify llega, pero el secreto no coincide | Comparar el resultado del paso 2 con la clave del panel de Shopify, corregir `.env` y regenerar la caché |
+| `Firma inválida` con `"signature_present":false` | La petición no viene de Shopify (prueba manual o tráfico ajeno) | Ninguna |
+| Ninguna línea nueva | Shopify no está enviando | Revisar que el webhook exista en el panel y que la URL sea exactamente `https://glowya.com.co/api/webhooks/shopify` |
+
+No usar "Enviar notificación de prueba" de Shopify en producción con `orders/create`: el pedido de ejemplo quedaría guardado como si fuera real.
 
 ### Flujo Dropi → Shopify → Laravel (webhooks)
 
@@ -613,9 +706,12 @@ Dropi marca orden como ENTREGADO
 | Archivo | Rol |
 |---|---|
 | `routes/api.php` | Registro de ruta `POST /webhooks/shopify` con middleware HMAC |
-| `Modules/Shopify/Http/Middleware/VerifyShopifyWebhook.php` | Verificación HMAC-SHA256 — prioriza `SHOPIFY_WEBHOOK_SECRET`, fallback a `SHOPIFY_API_SECRET` |
-| `Modules/Shopify/Http/Controllers/ShopifyWebhookController.php` | Router + handlers por topic (5 topics: fulfilled, fulfillments/create, fulfillments/update, cancelled, updated) |
+| `Modules/Shopify/Http/Middleware/VerifyShopifyWebhook.php` | Verificación HMAC-SHA256 — prioriza `SHOPIFY_WEBHOOK_SECRET`, fallback a `SHOPIFY_API_SECRET`. Registra `Firma inválida` en el log antes de responder 401 |
+| `Modules/Shopify/Http/Controllers/ShopifyWebhookController.php` | Router + handlers por topic (6 topics: orders/create, fulfilled, fulfillments/create, fulfillments/update, cancelled, updated) |
+| `Modules/Orders/Services/OrderService.php` | `importFromShopify()` — convierte el pedido de Shopify en una orden local (§8.3) |
 | `Modules/Orders/Database/Migrations/2026_05_10_200000_add_tracking_to_orders_table.php` | Migración que agrega `shopify_fulfillment_id`, `tracking_number`, `tracking_url` a `orders` |
+| `Modules/Orders/Database/Migrations/2026_11_14_100000_allow_external_shopify_orders.php` | Migración que añade `shopify` al enum `source` y vuelve opcionales cédula y correo |
+| `tests/Feature/Shopify/ShopifyOrderCreatedWebhookTest.php` | Tests del webhook `orders/create` (importación, duplicados, origen del bot, firma inválida) |
 | `config/services.php` | Mapeo de variables `.env` → `config('services.shopify.*')` |
 
 
